@@ -15,9 +15,12 @@ pode violar a licença dele.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import time
 import uuid
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +219,326 @@ def find_invalid_resource_names(decoded_dir: Path) -> list[str]:
         if path.name.startswith("$"):
             invalid.append(str(path))
     return invalid
+
+
+_RESOURCE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_TEXT_XML_REFERENCE_EXTENSIONS = {".xml"}
+
+
+def _resource_type(folder_name: str) -> str:
+    """Return the Android resource type, ignoring qualifiers such as -hdpi."""
+    return folder_name.split("-", 1)[0]
+
+
+def _resource_entry_name(path: Path) -> str:
+    name = path.stem
+    # Android nine-patch files are named *.9.png but their entry omits .9.
+    if path.name.lower().endswith(".9.png") and name.endswith(".9"):
+        name = name[:-2]
+    return name
+
+
+def _tree_signature(root: Path) -> tuple[tuple[str, str], ...]:
+    """Hash every regular file and record directories; reject links/special files."""
+    entries: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
+        if path.is_symlink():
+            raise OSError(f"Link simbólico não permitido na pasta: {path.relative_to(root)}")
+        rel = path.relative_to(root).as_posix()
+        if path.is_dir():
+            entries.append(("D:" + rel, ""))
+        elif path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append(("F:" + rel, digest))
+        else:
+            raise OSError(f"Tipo de ficheiro não suportado: {rel}")
+    return tuple(entries)
+
+
+def _xml_candidate_changes(data: bytes, old_names: dict[tuple[str, str], str], path: Path) -> tuple[bytes, int]:
+    """Rewrite only parsed XML resource tokens and typed resource declarations.
+
+    This deliberately is not a global byte/string replacement: references must be
+    syntactically typed Android references, or a name attribute on a declaration
+    whose resource type matches the renamed file.
+    """
+    import xml.etree.ElementTree as ET
+
+    text = data.decode("utf-8-sig")
+    try:
+        ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError(f"XML não analisável ({path}): {exc}") from exc
+
+    count = 0
+    # Keep comments byte-for-byte; Android XML references are rewritten only in
+    # parsed XML content outside comments, never in prose or comment examples.
+    comment_re = re.compile(r"<!--.*?-->", re.DOTALL)
+    pieces = comment_re.split(text)
+    comments = comment_re.findall(text)
+
+    def update_xml_segment(segment: str) -> str:
+        nonlocal count
+        for (res_type, old), new in sorted(old_names.items()):
+            ref = re.compile(
+                r"(?<![A-Za-z0-9_])(@(?:\*?[A-Za-z0-9_.]+:)?" + re.escape(res_type)
+                + r"/)" + re.escape(old) + r"(?![A-Za-z0-9_])"
+            )
+            segment, found = ref.subn(lambda match: match.group(1) + new, segment)
+            count += found
+
+        # public.xml, <item type="...">, and typed <drawable name="...">
+        # declarations: only replace the name attribute on the matching element.
+        tag_re = re.compile(r"<(public|item|[A-Za-z_][\w.-]*)\b[^>]*>", re.DOTALL)
+        attr_type_re = re.compile(r"\btype\s*=\s*([\"'])([^\"']+)\1")
+        attr_name_re = re.compile(r"\bname\s*=\s*([\"'])([^\"']+)\1")
+
+        def update_tag(tag_match: re.Match[str]) -> str:
+            nonlocal count
+            tag = tag_match.group(0)
+            tag_name = tag_match.group(1)
+            type_match = attr_type_re.search(tag)
+            name_match = attr_name_re.search(tag)
+            for (res_type, old), new in old_names.items():
+                declared_type = type_match.group(2) if type_match else tag_name
+                if declared_type == res_type and name_match and name_match.group(2) == old:
+                    start, end = name_match.span(2)
+                    tag = tag[:start] + new + tag[end:]
+                    count += 1
+                    break
+            return tag
+
+        return tag_re.sub(update_tag, segment)
+
+    rewritten: list[str] = []
+    for index, piece in enumerate(pieces):
+        rewritten.append(update_xml_segment(piece))
+        if index < len(comments):
+            rewritten.append(comments[index])
+    updated = "".join(rewritten).encode("utf-8")
+    # Preserve a UTF-8 BOM if the original had one.
+    if data.startswith(b"\xef\xbb\xbf"):
+        updated = b"\xef\xbb\xbf" + updated
+    return updated, count
+
+
+def plan_dollar_resource_repair(decoded_dir: Path) -> dict[str, Any]:
+    """Build a non-mutating proposal for invalid '$'-prefixed file resources.
+
+    Only exact XML resource references and typed declarations are candidates for
+    rewriting. Known non-XML references block the plan for manual review.
+    """
+    root = Path(decoded_dir)
+    if root.is_symlink() or not root.is_dir():
+        return {"ok": False, "message": "Pasta decodificada inválida ou simbólica; nada foi alterado.",
+                "renames": [], "updates": [], "conflicts": [], "warnings": []}
+    try:
+        root = root.resolve(strict=True)
+        res_dir = root / "res"
+        if res_dir.is_symlink() or not res_dir.is_dir():
+            return {"ok": False, "message": "Pasta res/ não encontrada ou não é segura.",
+                    "renames": [], "updates": [], "conflicts": [], "warnings": []}
+        _tree_signature(root)
+    except OSError as exc:
+        return {"ok": False, "message": f"Não foi possível validar a pasta: {exc}",
+                "renames": [], "updates": [], "conflicts": [], "warnings": []}
+
+    invalid = [Path(item) for item in find_invalid_resource_names(root)]
+    if not invalid:
+        return {"ok": False, "message": "Não encontrei ficheiros de recursos iniciados por '$'.",
+                "renames": [], "updates": [], "conflicts": [], "warnings": []}
+
+    conflicts: list[str] = []
+    warnings = ["Referências binárias ou construídas dinamicamente podem não ser encontradas; teste o APK reconstruído."]
+    rename_records: list[dict[str, str]] = []
+    names: dict[tuple[str, str], str] = {}
+    targets: set[Path] = set()
+    for source in invalid:
+        if not source.is_file() or source.is_symlink() or not source.resolve().is_relative_to(root):
+            conflicts.append(f"Caminho de recurso fora da pasta ou não regular: {source}")
+            continue
+        res_type = _resource_type(source.parent.name)
+        old = _resource_entry_name(source)
+        new = old[1:]
+        target = source.with_name(source.name[1:])
+        if not new or not _RESOURCE_NAME_RE.fullmatch(new):
+            conflicts.append(f"Nome de destino incompatível com AAPT2: {source.relative_to(root)} → {target.name}")
+            continue
+        if target in targets:
+            conflicts.append(f"Dois recursos apontariam para o mesmo ficheiro: {target.relative_to(root)}")
+        targets.add(target)
+        names[(res_type, old)] = new
+        rename_records.append({"source": source.relative_to(root).as_posix(),
+                               "target": target.relative_to(root).as_posix(),
+                               "type": res_type, "old_name": old, "new_name": new})
+
+    # Index the full Android resource namespace, not merely the source directory.
+    occupied: dict[str, set[str]] = {}
+    for path in res_dir.rglob("*"):
+        if path.is_symlink():
+            conflicts.append(f"Link simbólico dentro de res/: {path.relative_to(root)}")
+            continue
+        if path.is_file():
+            folder = path.parent.name
+            if folder.startswith("values"):
+                continue
+            res_type = _resource_type(folder)
+            occupied.setdefault(res_type, set()).add(_resource_entry_name(path))
+
+    xml_files = sorted(root.rglob("*.xml"))
+    parsed_roots: dict[Path, Any] = {}
+    import xml.etree.ElementTree as ET
+    for xml_path in xml_files:
+        if xml_path.is_symlink() or not xml_path.resolve().is_relative_to(root):
+            conflicts.append(f"XML simbólico ou fora da pasta: {xml_path}")
+            continue
+        try:
+            parsed_roots[xml_path] = ET.fromstring(xml_path.read_bytes())
+        except (OSError, ET.ParseError) as exc:
+            raw = b""
+            try:
+                raw = xml_path.read_bytes()
+            except OSError:
+                pass
+            if any(old.encode("utf-8") in raw for _, old in names):
+                conflicts.append(f"XML com referência potencial não analisável: {xml_path.relative_to(root)} ({exc})")
+
+    # Values and public declarations occupy names across every configuration.
+    for xml_path, xml_root in parsed_roots.items():
+        if not xml_path.is_relative_to(res_dir):
+            continue
+        folder = xml_path.parent.name
+        for element in xml_root.iter():
+            tag = element.tag.rsplit("}", 1)[-1]
+            res_type = element.attrib.get("type") if tag in {"item", "public"} else tag
+            name = element.attrib.get("name")
+            if res_type and name:
+                occupied.setdefault(res_type, set()).add(name)
+
+    source_keys = {(record["type"], record["old_name"]) for record in rename_records}
+    for record in rename_records:
+        target = root / record["target"]
+        if target.exists() and target not in invalid:
+            conflicts.append(f"O caminho de destino já existe: {record['target']}")
+        res_type, new = record["type"], record["new_name"]
+        # Any existing variant or values/public declaration with this name is a
+        # namespace conflict, including resources in a different qualifier.
+        if new in occupied.get(res_type, set()) and (res_type, new) not in source_keys:
+            conflicts.append(f"Colisão no espaço de nomes {res_type}: {new} já existe noutro recurso/configuração")
+
+    updates: list[dict[str, Any]] = []
+    known_non_xml: list[str] = []
+    replacements = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink() or path.suffix.lower() == ".xml":
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            conflicts.append(f"Não foi possível ler {path.relative_to(root)}: {exc}")
+            continue
+        if any(old.encode("utf-8") in data for _, old in names):
+            known_non_xml.append(path.relative_to(root).as_posix())
+    if known_non_xml:
+        conflicts.extend("Referência fora do XML suportado requer revisão manual: " + item for item in known_non_xml)
+
+    for xml_path in xml_files:
+        if xml_path not in parsed_roots or xml_path.is_symlink():
+            continue
+        try:
+            before = xml_path.read_bytes()
+            after, count = _xml_candidate_changes(before, names, xml_path)
+        except (OSError, UnicodeError, ValueError) as exc:
+            conflicts.append(str(exc))
+            continue
+        if after != before:
+            replacements += count
+            updates.append({"path": xml_path.relative_to(root).as_posix(),
+                            "references": count, "_before": before, "_after": after})
+
+    if not rename_records:
+        conflicts.append("Não foi possível preparar renomeações seguras.")
+    return {"ok": not conflicts, "message": "Proposta apenas; nenhuma alteração aplicada.",
+            "renames": rename_records, "updates": updates, "reference_count": replacements,
+            "conflicts": conflicts, "warnings": warnings}
+
+
+def apply_dollar_resource_repair(decoded_dir: Path, plan: dict[str, Any], confirmed: bool = False) -> dict[str, Any]:
+    """Apply a reviewed proposal only after explicit confirmation and verified backup."""
+    if not confirmed:
+        return {"ok": False, "message": "É necessária confirmação explícita; nada foi alterado."}
+    if not plan.get("ok"):
+        return {"ok": False, "message": "A proposta tem conflitos; nada foi alterado."}
+    root = Path(decoded_dir).resolve(strict=True)
+    fresh = plan_dollar_resource_repair(root)
+    if not fresh.get("ok"):
+        return {"ok": False, "message": "A verificação atual encontrou conflitos; nada foi alterado.",
+                "conflicts": fresh.get("conflicts", [])}
+    # Refuse stale plans rather than applying paths/references that changed since review.
+    if fresh["renames"] != plan.get("renames") or fresh.get("reference_count") != plan.get("reference_count"):
+        return {"ok": False, "message": "A pasta mudou desde a revisão; gere uma nova proposta.",
+                "conflicts": []}
+
+    backup = root.with_name(root.name + f".readroid-backup-{time.time_ns()}")
+    touched: list[Path] = []
+    temps: list[Path] = []
+    try:
+        before_signature = _tree_signature(root)
+        shutil.copytree(root, backup)
+        if _tree_signature(backup) != before_signature:
+            raise OSError("A verificação de integridade do backup falhou.")
+    except Exception as exc:
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        return {"ok": False, "message": f"Backup não verificado; nada foi alterado: {exc}", "backup": None}
+
+    try:
+        # Stage all updated XML next to the original, then replace each atomically.
+        for update in fresh["updates"]:
+            path = root / update["path"]
+            if path.read_bytes() != update["_before"]:
+                raise OSError(f"O ficheiro mudou durante a operação: {update['path']}")
+            temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.readroid-tmp")
+            temps.append(temp)
+            temp.write_bytes(update["_after"])
+            os.chmod(temp, path.stat().st_mode)
+            temp.replace(path)
+            touched.append(path)
+        for record in fresh["renames"]:
+            source, target = root / record["source"], root / record["target"]
+            if target.exists() or not source.is_file():
+                raise OSError(f"Conflito durante a renomeação: {record['source']}")
+            source.rename(target)
+            touched.append(target)
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        # Restore moved resource files from the verified snapshot, and restore XML.
+        for record in reversed(fresh["renames"]):
+            source, target = root / record["source"], root / record["target"]
+            if target.exists() and not source.exists():
+                try:
+                    target.rename(source)
+                except OSError as rollback_exc:
+                    rollback_errors.append(f"{record['source']}: {rollback_exc}")
+        for update in fresh["updates"]:
+            path = root / update["path"]
+            if path.exists() and path.read_bytes() != update["_before"]:
+                try:
+                    shutil.copy2(backup / update["path"], path)
+                except OSError as rollback_exc:
+                    rollback_errors.append(f"{update['path']}: {rollback_exc}")
+        for temp in temps:
+            temp.unlink(missing_ok=True)
+        message = f"Falha ao aplicar; foi tentada a reversão pelo backup: {exc}"
+        if rollback_errors:
+            message += " | ERRO de reversão: " + "; ".join(rollback_errors)
+        return {"ok": False, "message": message, "backup": str(backup),
+                "rollback_errors": rollback_errors}
+
+    return {"ok": True, "message": "Correção aplicada após confirmação; backup verificado e mantido.",
+            "backup": str(backup), "renamed": len(fresh["renames"]),
+            "references_updated": fresh.get("reference_count", 0),
+            "warnings": fresh.get("warnings", [])}
 
 
 def rebuild_apk(decoded_dir: Path, output_apk: Path) -> dict[str, Any]:
