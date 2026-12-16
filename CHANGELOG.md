@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased — updated menu, Java/JADX setup and option 11 diagnostics
-- Option 6 offers explicit, confirmed Termux installation of OpenJDK 21 and JADX.
-- Reports installation failures and verifies both executables before declaring success.
+## Unreleased — optional safe AAPT2 resource repair, diagnostics and maintenance
+- Option 11 can now propose a dry-run repair for file-based resources beginning with `$`; it applies nothing unless the user explicitly confirms after reviewing the plan.
+- The repair checks resource-name collisions across qualified folders and typed values/public declarations; it edits only typed XML resource references/declarations, never blind global text matches.
+- Before mutation, ReaDroid creates an independent sibling backup and verifies its full file/directory signature. Changes are staged per XML file and rolled back from the backup if an application step fails.
+- Known non-XML references block the automatic repair for manual review. Binary and dynamically assembled references may remain undiscovered; the prompt warns that rebuild and device validation are still required.
+- Added regression coverage for backup failure, cross-configuration conflicts, rollback, XML/public.xml references, explicit confirmation, non-XML references and files outside scope.
+- Option 6 offers explicit, confirmed Termux installation of OpenJDK 21 and JADX; it reports failures and verifies both executables.
 - Refreshed the terminal menu layout and dependency indicators for phone screens; existing menu numbers remain unchanged.
-- Option 11 preflights file resource names beginning with `$` and reports offending file paths before AAPT2; it does not auto-rename resources or mutate the extraction.\n- Apktool rebuilds to a unique temporary APK and only replaces the destination after success, preserving prior outputs on failure.\n- Option 11 now prints the failing tool exit code and both stdout/stderr tails (sanitized), including Apktool resource errors often emitted on stdout. It will not erase an existing signing key automatically.
+- Option 11 preflights remaining invalid resource names and reports offending paths before AAPT2. Apktool rebuilds to a unique temporary APK and only replaces the destination after success, preserving prior outputs on failure.
+- Option 11 prints the failing tool exit code and sanitized stdout/stderr tails, including Apktool resource errors often emitted on stdout. It will not erase an existing signing key automatically.
 
 ## 0.6.0 - 2026-11-11
 - Copy reports, newly extracted outputs, and rebuilt APKs to `~/storage/downloads/ReaDroid` when shared storage is available; retain private originals for working and rebuilding.

@@ -22,9 +22,13 @@ Na pasta extraída havia 40 ficheiros em `res/drawable` cujo nome começava por 
 - Identificar os nomes, todas as configurações do recurso e respetivas referências em XML, `public.xml`, smali e outros ficheiros. Verificar colisões no espaço de nomes de recursos, não apenas nomes de ficheiros na mesma pasta. Nomes podem também ser usados dinamicamente ou em ficheiros binários.
 - Uma substituição textual ampla pode alterar texto que não é uma referência a recursos; referências binárias ou dinâmicas podem escapar. Não aplicar renomeações automaticamente sem análise, testes e revisão das alterações.
 - Validar reconstrução, assinatura, instalação e funcionamento em ambiente apropriado. Reassinar altera a identidade do certificado e pode impedir atualização sobre o original. Concluir `apktool b` por si só não comprova que a aplicação funciona.
-- A opção 11 do ReaDroid já assinala os ficheiros com `$` no início, mas **não os corrige automaticamente**. Este documento é um registo de um caso, não uma correção universal.
+- A opção 11 do ReaDroid assinala os ficheiros com `$` e pode apresentar uma proposta de reparação opcional. A análise é apenas de leitura; a aplicação exige confirmação explícita separada.
+- Antes de aplicar, a versão atual verifica colisões no espaço de nomes de recursos, incluindo configurações qualificadas e declarações `values`/`public.xml`; cria um backup independente ao lado da extração e compara o conteúdo do backup antes de tocar nos originais.
+- Só referências Android tipadas e declarações `public.xml`/XML correspondentes são atualizadas. Conflitos e referências conhecidas fora do XML suportado bloqueiam a aplicação. Nenhuma substituição global é feita.
+- A deteção não consegue provar a ausência de referências binárias nem de nomes construídos dinamicamente. O utilizador deve rever os avisos, reconstruir e testar o APK em dispositivo; sucesso em `apktool b` não comprova instalação ou funcionamento.
+- A operação não altera o APK original. O backup da extração é mantido mesmo depois de uma correção bem-sucedida; se uma etapa de alteração falhar, ReaDroid tenta reverter os ficheiros alterados a partir desse backup.
 
-O APK, a extração, o backup e a chave do utilizador não fazem parte deste repositório.
+O APK, a extração, o backup e a chave do utilizador não fazem parte deste repositório. A rotina automatizada é uma salvaguarda para casos analisáveis, não uma garantia universal.
 
 ## Script pontual utilizado no caso (registo histórico)
 
