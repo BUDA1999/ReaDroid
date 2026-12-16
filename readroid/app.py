@@ -20,8 +20,9 @@ def print(*args, **kwargs):
     _builtins.print(*(tr(arg) if isinstance(arg, str) else arg for arg in args), **kwargs)
 from .analyzer import (analyze_manifest, decompile_with_jadx, extension_warning, extract_smali_with_apktool,
                        inspect_apk, scan_strings, write_report)
-from .builder import (DEFAULT_ALIAS, DEFAULT_STOREPASS, QUICK_EDITS, apply_quick_edits, build_pipeline,
-                      rename_package, valid_package_name, verify_apk)
+from .builder import (DEFAULT_ALIAS, DEFAULT_STOREPASS, QUICK_EDITS, apply_dollar_resource_repair,
+                      apply_quick_edits, build_pipeline, find_invalid_resource_names,
+                      plan_dollar_resource_repair, rename_package, valid_package_name, verify_apk)
 
 # Usa a pasta desta cópia do projeto, não uma pasta fixa em ~/ReaDroid.
 # Isso evita salvar os resultados em outro lugar quando o projeto foi extraído
@@ -499,6 +500,42 @@ def _step_diagnostics(step: dict, max_chars: int = 1200) -> str:
     return "\n".join(parts)
 
 
+def review_dollar_resource_repair(decoded: Path) -> bool:
+    """Offer a dry-run, then require a second explicit answer before mutation."""
+    invalid = find_invalid_resource_names(decoded)
+    if not invalid:
+        return True
+    print(YELLOW + f"\nEncontrei {len(invalid)} recurso(s) com nome iniciado por '$'." + RESET)
+    print("Vou analisar uma proposta segura; esta análise não altera ficheiros.")
+    plan = plan_dollar_resource_repair(decoded)
+    for record in plan.get("renames", []):
+        print(f"  {record['source']} → {record['target']} ({record['type']})")
+    print(f"Referências XML tipadas que seriam atualizadas: {plan.get('reference_count', 0)}")
+    for conflict in plan.get("conflicts", []):
+        print(RED + "  Bloqueio: " + sanitize(conflict) + RESET)
+    for warning in plan.get("warnings", []):
+        print(YELLOW + "  Aviso: " + sanitize(warning) + RESET)
+    if not plan.get("ok"):
+        print(YELLOW + "A proposta não pode ser aplicada com segurança. Nada foi alterado." + RESET)
+        return True
+    answer = safe_input("Aplicar esta proposta? Será criado e verificado um backup independente; confirme [s/N]: ")
+    if answer.strip().lower() not in ("s", "sim"):
+        print("Correção cancelada; a extração permanece sem alterações.")
+        return True
+    result = apply_dollar_resource_repair(decoded, plan, confirmed=True)
+    if not result.get("ok"):
+        print(RED + sanitize(result.get("message", "Falha na correção.")) + RESET)
+        if result.get("backup"):
+            print("Backup preservado em:", sanitize(result["backup"]))
+        return False
+    print(GREEN + result["message"] + RESET)
+    print(f"Renomeados: {result['renamed']} | Referências XML atualizadas: {result['references_updated']}")
+    print("Backup independente verificado:", sanitize(result["backup"]))
+    for warning in result.get("warnings", []):
+        print(YELLOW + "Aviso: " + sanitize(warning) + RESET)
+    return True
+
+
 def rebuild_and_sign() -> None:
     print(CYAN + "\nReconstrução e compilação automatizada" + RESET)
     print(YELLOW + "Use só em APKs seus ou que você tem autorização para modificar." + RESET)
@@ -511,6 +548,10 @@ def rebuild_and_sign() -> None:
         print(YELLOW + "Essa pasta não parece ser uma saída do Apktool (opção 5). Confira o caminho." + RESET)
         if safe_input("Continuar mesmo assim? (s/N): ").strip().lower() != "s":
             return
+
+    if not review_dollar_resource_repair(decoded):
+        print("Build interrompido; verifique o backup e a pasta antes de tentar novamente.")
+        return
 
     edits: list[str] = []
     if safe_input("Aplicar alguma edição rápida antes de compilar? (s/N): ").strip().lower() == "s":
